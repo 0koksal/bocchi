@@ -1,7 +1,7 @@
-# Bocchi Doctor - PC diagnostics for Bocchi and LTK Manager
+# Bocchi Doctor - PC diagnostics for Bocchi
 #
 # Read-only by default. Pass -Fix to remove the RUNASADMIN compatibility flags
-# that cause LTK Manager's LEAGUE_ELEVATED / MANAGER_ELEVATED errors.
+# that cause LEAGUE_ELEVATED / WINDOWS_ADMIN_SHELL errors.
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\doctor.ps1
@@ -32,24 +32,11 @@ $script:SeenFixes = New-Object System.Collections.ArrayList
 $script:NativeAvailable = $false
 $script:League = $null
 $script:LeagueElevationFixed = $false
-$script:InjectionMethod = 'ltk'
+$script:InjectionMethod = 'wadalign'
 $script:UacDisabled = $false
 $script:BuiltinAdmin = $false
-$script:AppBridgeNotRunning = $false
 $script:AppVcRedistMissing = $false
-$script:AppPatcherOutdated = $false
 $script:BocchiData = Join-Path $env:APPDATA 'bocchi'
-$script:LtkData = Join-Path $env:APPDATA 'dev.leaguetoolkit.manager'
-$script:BridgeRoot = Join-Path $script:BocchiData 'official-ltk-bridge'
-
-# Official LTK Manager binaries Bocchi has verified (the same SHA-256 values
-# the bridge pins). A different build may still work, but it has not been
-# tested, so doctor reports it as a warning rather than a failure.
-$script:LtkManagerDigests = @{
-    '67a668db37f66dccc25beb273ff87b66172c134c650f299c6b55f26319d437a6' = '1.33.0'
-    'db83114d1bd95bd207ffd79c14b5f701c9583a2287bf9e330943963c1c4b08de' = '1.32.0'
-}
-$script:LtkHostDigest = '27de1bfdbf37129e42c12b18cc7b4f75c15d39bcd7afefe65c4c33d0e99fe856'
 
 function Add-Section {
     param([string]$Name)
@@ -248,6 +235,15 @@ function Get-CompatLayers {
     return @($entries)
 }
 
+# Returns a compatibility layers value without RUNASADMIN, or '' when only the
+# "~" / "$" markers would be left (the value can then be deleted).
+function Get-LayersWithoutRunAs {
+    param([string]$Layers)
+    $tokens = @(([string]$Layers).Trim() -split '\s+' | Where-Object { $_ -and $_ -notmatch '^(?i)RUNASADMIN$' })
+    if (-not ($tokens | Where-Object { $_ -notin @('~', '$') })) { return '' }
+    return ($tokens -join ' ')
+}
+
 function Get-IfeoDebuggers {
     $targets = @(
         'League of Legends.exe',
@@ -257,8 +253,6 @@ function Get-IfeoDebuggers {
         'RiotClientServices.exe',
         'RiotClientUx.exe',
         'RiotClientUxRender.exe',
-        'ltk-manager.exe',
-        'ltk_patcher_host.exe',
         'Bocchi.exe',
         'mod-tools.exe'
     )
@@ -605,82 +599,13 @@ function Find-LeagueGamePath {
     return $null
 }
 
-function Get-LtkInstalls {
-    $found = @{}
-
-    $uninstallRoots = @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKCU:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
-    )
-
-    foreach ($root in $uninstallRoots) {
-        if (-not (Test-Path -LiteralPath $root)) { continue }
-        foreach ($entry in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
-            $props = Get-ItemProperty -LiteralPath $entry.PSPath -ErrorAction SilentlyContinue
-            if (-not $props -or $props.DisplayName -ne 'LTK Manager') { continue }
-
-            $installDir = $null
-            if ($props.InstallLocation) {
-                $installDir = ([string]$props.InstallLocation).Trim().Trim('"').TrimEnd('\')
-            }
-            if (-not $installDir -and $props.UninstallString) {
-                $uninstaller = ([string]$props.UninstallString).Trim()
-                if ($uninstaller -match '^"([^"]+)"') { $uninstaller = $Matches[1] } elseif ($uninstaller -match '^(\S+)') { $uninstaller = $Matches[1] }
-                $installDir = Split-Path -Parent $uninstaller
-            }
-            if (-not $installDir) { continue }
-
-            $key = $installDir.ToLowerInvariant()
-            if (-not $found.ContainsKey($key)) {
-                $version = $null
-                if ($props.DisplayVersion) { $version = [string]$props.DisplayVersion }
-                $found[$key] = [pscustomobject]@{
-                    InstallDir = $installDir
-                    Manager    = Join-Path $installDir 'ltk-manager.exe'
-                    Patcher    = Join-Path $installDir 'ltk_patcher_host.exe'
-                    Version    = $version
-                    Source     = 'Add/Remove Programs'
-                }
-            }
-        }
-    }
-
-    $knownDirs = @()
-    if ($env:ProgramFiles) { $knownDirs += (Join-Path $env:ProgramFiles 'LTK Manager') }
-    if (${env:ProgramFiles(x86)}) { $knownDirs += (Join-Path ${env:ProgramFiles(x86)} 'LTK Manager') }
-    if ($env:LOCALAPPDATA) {
-        $knownDirs += (Join-Path $env:LOCALAPPDATA 'LTK Manager')
-        $knownDirs += (Join-Path $env:LOCALAPPDATA 'Programs\LTK Manager')
-    }
-    if ($env:APPDATA) { $knownDirs += (Join-Path $env:APPDATA 'LTK Manager') }
-
-    foreach ($dir in $knownDirs) {
-        $manager = Join-Path $dir 'ltk-manager.exe'
-        if (-not (Test-Path -LiteralPath $manager)) { continue }
-        $key = $dir.ToLowerInvariant()
-        if (-not $found.ContainsKey($key)) {
-            $found[$key] = [pscustomobject]@{
-                InstallDir = $dir
-                Manager    = $manager
-                Patcher    = Join-Path $dir 'ltk_patcher_host.exe'
-                Version    = Get-FileVersion $manager
-                Source     = 'known folder'
-            }
-        }
-    }
-
-    return @($found.Values)
-}
-
 # ---------------------------------------------------------------------------
 # Header
 # ---------------------------------------------------------------------------
 
 Write-Host ''
 Write-Host 'Bocchi Doctor' -ForegroundColor Cyan
-Write-Host "Diagnostics for Bocchi 2.0.54 and LTK Manager - version $($script:DoctorVersion)" -ForegroundColor DarkGray
+Write-Host "Diagnostics for Bocchi and WadAlign - version $($script:DoctorVersion)" -ForegroundColor DarkGray
 Write-Host 'Read-only by default. Pass -Fix to remove RUNASADMIN compatibility flags.' -ForegroundColor DarkGray
 
 $isAdmin = Test-IsAdmin
@@ -715,9 +640,9 @@ $architecture = $env:PROCESSOR_ARCHITECTURE
 if ($architecture -eq 'AMD64') {
     Add-Result 'OK' 'Architecture' '64-bit Windows (AMD64)'
 } elseif ($architecture -eq 'ARM64') {
-    Add-Result 'WARN' 'Architecture' 'ARM64 Windows' @() 'Bocchi and LTK Manager are x64 applications. They can run under emulation, but injection may fail. Use an x64 PC if possible.'
+    Add-Result 'WARN' 'Architecture' 'ARM64 Windows' @() 'Bocchi is a x64 application. It can run under emulation, but injection may fail. Use an x64 PC if possible.'
 } else {
-    Add-Result 'FAIL' 'Architecture' "Unsupported architecture: $architecture" @() 'Bocchi and LTK Manager require 64-bit Windows.'
+    Add-Result 'FAIL' 'Architecture' "Unsupported architecture: $architecture" @() 'Bocchi requires 64-bit Windows.'
 }
 
 $enableLua = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA'
@@ -732,11 +657,11 @@ try {
     $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     if ($currentSid -match '-500$') {
         $script:BuiltinAdmin = $true
-        Add-Result 'WARN' 'Account' 'Built-in Administrator account detected' @() 'UAC does not filter this account, so every process runs elevated. Create a normal administrator account and use it for League, Bocchi and LTK Manager.'
+        Add-Result 'WARN' 'Account' 'Built-in Administrator account detected' @() 'UAC does not filter this account, so every process runs elevated. Create a normal administrator account and use it for League and Bocchi.'
     }
 } catch {}
 
-# LTK Manager refuses to patch when the process chain is elevated. Checking the
+# The patcher refuses to work when the process chain is elevated. Checking the
 # shell catches "everything runs as administrator" even when this script itself
 # is started normally (Rose does the same through explorer.exe's token).
 $shellAccount = Get-ShellAccount
@@ -747,7 +672,7 @@ if ($shellAccount) {
         } elseif ($script:UacDisabled) {
             Add-Result 'INFO' 'Windows shell' 'explorer.exe runs elevated, as expected with UAC disabled'
         } else {
-            Add-Result 'WARN' 'Windows shell' 'explorer.exe runs as administrator' @('Programs started from the desktop, including League and LTK Manager, inherit that elevation.') 'Sign out and sign in normally. If explorer.exe still runs elevated, check the shell replacement and Task Scheduler startup entries, or use a regular administrator account.'
+            Add-Result 'WARN' 'Windows shell' 'explorer.exe runs as administrator' @('Programs started from the desktop, including League and Bocchi, inherit that elevation.') 'Sign out and sign in normally. If explorer.exe still runs elevated, check the shell replacement and Task Scheduler startup entries, or use a regular administrator account.'
         }
     } else {
         Add-Result 'OK' 'Windows shell' 'explorer.exe runs normally (not elevated)'
@@ -776,39 +701,13 @@ $tempWritable = Test-IsWritable $env:TEMP
 if ($tempWritable -eq $true) {
     Add-Result 'OK' 'Temp folder' "$env:TEMP is writable"
 } elseif ($tempWritable -eq $false) {
-    Add-Result 'FAIL' 'Temp folder' "$env:TEMP is not writable" @() 'Clear %TEMP% or fix its permissions. Bocchi and the LTK installer need a writable temp folder.'
+    Add-Result 'FAIL' 'Temp folder' "$env:TEMP is not writable" @() 'Clear %TEMP% or fix its permissions. Bocchi needs a writable temp folder.'
 } else {
     Add-Result 'INFO' 'Temp folder' "$env:TEMP was not found"
 }
 
-$webViewKeys = @(
-    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
-    'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
-    'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-)
-$webViewVersion = $null
-foreach ($key in $webViewKeys) {
-    $value = Get-RegValue $key 'pv'
-    if ($value) { $webViewVersion = [string]$value; break }
-}
-if (-not $webViewVersion) {
-    foreach ($dir in @(
-        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView\Application'),
-        (Join-Path $env:ProgramFiles 'Microsoft\EdgeWebView\Application')
-    )) {
-        if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
-        $sub = Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
-        if ($sub) { $webViewVersion = $sub.Name; break }
-    }
-}
-if ($webViewVersion) {
-    Add-Result 'OK' 'WebView2' "Installed: $webViewVersion"
-} else {
-    Add-Result 'WARN' 'WebView2' 'Microsoft Edge WebView2 Runtime was not found' @() 'LTK Manager uses WebView2 to draw its window. Install the Evergreen WebView2 Runtime from Microsoft, then restart LTK Manager.'
-}
-
 if ($isAdmin) {
-    Add-Result 'INFO' 'Script access' 'Running as administrator' @('Only needed to remove HKLM entries. Bocchi, League and LTK Manager should still run normally.')
+    Add-Result 'INFO' 'Script access' 'Running as administrator' @('Only needed to remove HKLM entries. Bocchi and League should still run normally.')
 } else {
     Add-Result 'INFO' 'Script access' 'Running as a normal user' @('HKLM compatibility entries can only be removed from an elevated prompt.')
 }
@@ -828,8 +727,7 @@ if ($proxyEnable -eq 1) {
 $endpoints = @(
     [pscustomobject]@{ Name = 'GitHub'; Url = 'https://github.com' },
     [pscustomobject]@{ Name = 'GitHub API'; Url = 'https://api.github.com' },
-    [pscustomobject]@{ Name = 'GitHub raw content'; Url = 'https://raw.githubusercontent.com' },
-    [pscustomobject]@{ Name = 'LTK patcher service'; Url = 'https://patcher.leaguetoolkit.dev' }
+    [pscustomobject]@{ Name = 'GitHub raw content'; Url = 'https://raw.githubusercontent.com' }
 )
 
 $reachable = @()
@@ -845,9 +743,9 @@ foreach ($endpoint in $endpoints) {
 if ($unreachable.Count -eq 0) {
     Add-Result 'OK' 'Internet' ('Reached: ' + ($reachable -join ', '))
 } elseif ($reachable.Count -eq 0) {
-    Add-Result 'FAIL' 'Internet' 'No connection to GitHub or the LTK patcher service' @() 'Check your internet connection, VPN/proxy, DNS and firewall. If GitHub is blocked in your country, use a VPN.'
+    Add-Result 'FAIL' 'Internet' 'No connection to GitHub' @() 'Check your internet connection, VPN/proxy, DNS and firewall. If GitHub is blocked in your country, use a VPN.'
 } else {
-    Add-Result 'WARN' 'Internet' ('Could not reach: ' + ($unreachable -join ', ')) @() 'Skins, updates or the LTK patcher download may fail. Check VPN/proxy, DNS and firewall rules.'
+    Add-Result 'WARN' 'Internet' ('Could not reach: ' + ($unreachable -join ', ')) @() 'Skins, updates or downloads may fail. Check VPN/proxy, DNS and firewall rules.'
 }
 
 # ---------------------------------------------------------------------------
@@ -866,6 +764,7 @@ if ($script:BocchiSettings -and $script:BocchiSettings.gamePath) {
 if ($script:BocchiSettings -and $script:BocchiSettings.injectionMethod) {
     $script:InjectionMethod = [string]$script:BocchiSettings.injectionMethod
 }
+if ($script:InjectionMethod -ne 'cslol') { $script:InjectionMethod = 'wadalign' }
 
 $script:League = Find-LeagueGamePath -SettingsGamePath $savedGamePath
 
@@ -936,7 +835,7 @@ $toolOther = @()
 
 foreach ($entry in $layers) {
     $isLeagueRiot = $entry.Base -match '^(?i)(League|Riot)'
-    $isTool = $entry.Base -match '^(?i)(cslol-|ltk_patcher|ltk-manager|Bocchi)'
+    $isTool = $entry.Base -match '^(?i)(cslol-|Bocchi)'
     if (-not $isLeagueRiot -and -not $isTool) { continue }
 
     $hasRunAs = $entry.Layers -match '(?i)\bRUNASADMIN\b'
@@ -953,7 +852,7 @@ if ($leagueRiotRunAs.Count -gt 0) {
     foreach ($entry in $leagueRiotRunAs) {
         $details += "$($entry.Root): $($entry.Exe)  [$($entry.Layers)]"
     }
-    Add-Result 'FAIL' 'League elevation' 'League or Riot is set to "Run as administrator"' $details 'This is what causes LEAGUE_ELEVATED. Untick "Run this program as an administrator" in the Compatibility tab of each listed program (for one marked "all users", use "Change settings for all users" first). Then close League, Riot Client, Bocchi and LTK Manager completely and reopen them normally.' -Tag 'RUNASADMIN'
+    Add-Result 'FAIL' 'League elevation' 'League or Riot is set to "Run as administrator"' $details 'This is what causes LEAGUE_ELEVATED. Untick "Run this program as an administrator" in the Compatibility tab of each listed program (for one marked "all users", use "Change settings for all users" first). Then close League, Riot Client and Bocchi completely and reopen them normally.' -Tag 'RUNASADMIN'
 } elseif ($leagueRiotOther.Count -gt 0) {
     $details = @()
     foreach ($entry in $leagueRiotOther) {
@@ -964,25 +863,25 @@ if ($leagueRiotRunAs.Count -gt 0) {
     Add-Result 'OK' 'League elevation' 'No "Run as administrator" flag on League or Riot'
 }
 
-$ltkRunAs = @($toolRunAs | Where-Object { $_.Base -match '^(?i)(cslol-|ltk_patcher|ltk-manager)' })
-$ltkOther = @($toolOther | Where-Object { $_.Base -match '^(?i)(cslol-|ltk_patcher|ltk-manager)' })
+$cslolRunAs = @($toolRunAs | Where-Object { $_.Base -match '^(?i)cslol-' })
+$cslolOther = @($toolOther | Where-Object { $_.Base -match '^(?i)cslol-' })
 $bocchiRunAs = @($toolRunAs | Where-Object { $_.Base -match '^(?i)Bocchi' })
 $bocchiOther = @($toolOther | Where-Object { $_.Base -match '^(?i)Bocchi' })
 
-if ($ltkRunAs.Count -gt 0) {
+if ($cslolRunAs.Count -gt 0) {
     $details = @()
-    foreach ($entry in $ltkRunAs) {
+    foreach ($entry in $cslolRunAs) {
         $details += "$($entry.Root): $($entry.Exe)  [$($entry.Layers)]"
     }
-    Add-Result 'FAIL' 'LTK elevation' 'An LTK or cslol binary is set to "Run as administrator"' $details 'LTK Manager and its patcher must start normally. Remove the RUNASADMIN flag and reopen LTK Manager without "Run as administrator".' -Tag 'RUNASADMIN'
-} elseif ($ltkOther.Count -gt 0) {
+    Add-Result 'FAIL' 'cslol elevation' 'A cslol binary is set to "Run as administrator"' $details 'cslol must start normally. Remove the RUNASADMIN flag and reopen Bocchi without "Run as administrator".' -Tag 'RUNASADMIN'
+} elseif ($cslolOther.Count -gt 0) {
     $details = @()
-    foreach ($entry in $ltkOther) {
+    foreach ($entry in $cslolOther) {
         $details += "$($entry.Root): $($entry.Exe)  [$($entry.Layers)]"
     }
-    Add-Result 'WARN' 'LTK elevation' 'Compatibility flags are set on an LTK or cslol binary' $details 'Uncheck every compatibility option on these executables.'
+    Add-Result 'WARN' 'cslol elevation' 'Compatibility flags are set on a cslol binary' $details 'Uncheck every compatibility option on these executables.'
 } else {
-    Add-Result 'OK' 'LTK elevation' 'No "Run as administrator" flag on LTK or cslol binaries'
+    Add-Result 'OK' 'cslol elevation' 'No "Run as administrator" flag on cslol binaries'
 }
 
 if ($bocchiRunAs.Count -gt 0) {
@@ -1010,34 +909,14 @@ Add-ProcessCheck -Area 'League process' -Label 'League/Riot' -Names @(
     'RiotClientCrashHandler'
 ) -ElevatedStatus 'FAIL' -ElevatedFix 'Close League and Riot Client completely (tray icon > Exit), then start them normally. If they still elevate, untick "Run this program as an administrator" in the Compatibility tab of RiotClientServices.exe, LeagueClient.exe and League of Legends.exe (also under "Change settings for all users").'
 
-Add-ProcessCheck -Area 'LTK process' -Label 'LTK Manager' -Names @('ltk-manager') -ElevatedStatus 'FAIL' -ElevatedFix 'Close LTK Manager and open it normally. If it keeps elevating, remove RUNASADMIN from ltk-manager.exe and check its shortcut for "Run as administrator".'
-
-Add-ProcessCheck -Area 'LTK process' -Label 'LTK patcher host' -Names @('ltk_patcher_host') -ElevatedStatus 'WARN' -ElevatedFix 'Stop the patcher, close Bocchi and LTK Manager, then reopen Bocchi normally. The patcher host should not inherit administrator rights.'
-
 Add-ProcessCheck -Area 'Bocchi process' -Label 'Bocchi' -Names @('Bocchi') -ElevatedStatus 'WARN' -ElevatedFix 'Close Bocchi and start it from the Start Menu without "Run as administrator". An elevated Bocchi cannot work with a normal League.'
 
 Add-ProcessCheck -Area 'cslol process' -Label 'mod-tools' -Names @('mod-tools') -ElevatedStatus 'WARN' -ElevatedFix 'Close Bocchi, end mod-tools.exe in Task Manager, then reopen Bocchi normally.'
-
-$ltkManagerProcs = @(Get-RunningProcesses @('ltk-manager'))
-$ltkHostProcs = @(Get-RunningProcesses @('ltk_patcher_host'))
-if ($ltkHostProcs.Count -gt 0 -and $ltkManagerProcs.Count -eq 0) {
-    Add-Result 'WARN' 'LTK process' 'ltk_patcher_host is running without LTK Manager' @() 'End ltk_patcher_host.exe in Task Manager, then reopen Bocchi or LTK Manager normally.'
-}
 
 $bocchiProcs = @(Get-RunningProcesses @('Bocchi'))
 $modToolsProcs = @(Get-RunningProcesses @('mod-tools'))
 if ($modToolsProcs.Count -gt 0 -and $bocchiProcs.Count -eq 0) {
     Add-Result 'WARN' 'cslol process' 'mod-tools is running without Bocchi' @() 'End mod-tools.exe in Task Manager, then reopen Bocchi normally.'
-}
-
-# A leftover LTK Manager (or its patcher) while Bocchi is closed blocks the
-# next Apply with "Close the existing Manager/patcher/game before Apply".
-if (($ltkManagerProcs.Count -gt 0 -or $ltkHostProcs.Count -gt 0) -and $bocchiProcs.Count -eq 0) {
-    $lingering = @()
-    foreach ($proc in @($ltkManagerProcs + $ltkHostProcs)) {
-        $lingering += ("{0} (PID {1})" -f $proc.ProcessName, $proc.Id)
-    }
-    Add-Result 'WARN' 'LTK process' 'LTK Manager or its patcher is still running while Bocchi is closed' $lingering 'This leftover instance makes the next Apply fail with "Close the existing Manager/patcher/game before Apply". Open Task Manager (Ctrl+Shift+Esc), go to the Details tab, end ltk-manager.exe and ltk_patcher_host.exe, then reopen Bocchi. Next time close Bocchi with "Quit Bocchi" from the tray so it stops LTK Manager itself.'
 }
 
 # ---------------------------------------------------------------------------
@@ -1111,117 +990,34 @@ if (Test-Path -LiteralPath $appErrorsFile) {
 
             $appStatus = if ($ageDays -le 7) { 'WARN' } else { 'INFO' }
             Add-Result $appStatus 'App error history' ("Bocchi recorded $($appErrors.Count) patcher error(s); the latest is $($latest.code) from $latestTime") $appDetails 'Open Bocchi > Settings > Troubleshooting to read what each error means and its fix. Use the matching finding in this report to fix the PC cause.'
-            $script:AppBridgeNotRunning = @($appErrors | Where-Object { [string]$_.code -eq 'BRIDGE_NOT_RUNNING' }).Count -gt 0
             $script:AppVcRedistMissing = @($appErrors | Where-Object { [string]$_.code -eq 'VC_REDIST_MISSING' }).Count -gt 0
-            $script:AppPatcherOutdated = @($appErrors | Where-Object { [string]$_.code -eq 'PATCHER_OUTDATED' }).Count -gt 0
         }
     } catch {
         Add-Result 'INFO' 'App error history' 'troubleshooting.json exists but could not be read'
     }
 }
 
-if ($script:InjectionMethod -eq 'ltk') {
-    $bridgeManager = Join-Path $script:BridgeRoot 'app\ltk-manager.exe'
-    $bridgePatcher = Join-Path $script:BridgeRoot 'app\ltk_patcher_host.exe'
-    $bridgeManifest = Join-Path $script:BridgeRoot 'app\bocchi-install.json'
-    $bridgeLibrary = Join-Path $script:BridgeRoot 'libraries\persistent'
+if ($script:InjectionMethod -eq 'wadalign') {
+    $wadState = Join-Path $script:BocchiData 'wadalign'
+    $wadPlans = Join-Path $wadState 'plans'
 
-    if (Test-Path -LiteralPath $script:BridgeRoot) {
-        Add-Result 'OK' 'LTK bridge' $script:BridgeRoot
+    if (Test-Path -LiteralPath $wadState) {
+        Add-Result 'OK' 'WadAlign state' $wadState
+        $wadStateWritable = Test-IsWritable $wadState
+        if ($wadStateWritable -eq $false) {
+            Add-Result 'FAIL' 'WadAlign state' "$wadState is not writable" @() 'Fix permissions on %APPDATA%occhi, or delete the folder and let Bocchi rebuild it on the next Apply.'
+        }
     } else {
-        Add-Result 'WARN' 'LTK bridge' 'Bocchi has not prepared its private LTK Manager copy yet' @() 'Open Bocchi, select a skin and click Apply once. Bocchi will copy the installed LTK Manager into its own app data folder.'
+        Add-Result 'INFO' 'WadAlign state' 'Bocchi has not built a WadAlign plan yet' @('Open Bocchi, select a skin and click Apply once.')
     }
 
-    if (Test-Path -LiteralPath $bridgeManager) {
-        Add-Result 'OK' 'Bridge manager' $bridgeManager
-    } else {
-        Add-Result 'WARN' 'Bridge manager' 'Bocchi has no private ltk-manager.exe' @() 'Install LTK Manager, then open Bocchi and click Apply once so it can copy the files.'
-    }
-
-    if (Test-Path -LiteralPath $bridgePatcher) {
-        Add-Result 'OK' 'Bridge patcher' $bridgePatcher
-    } else {
-        Add-Result 'WARN' 'Bridge patcher' 'Bocchi has no private ltk_patcher_host.exe' @() 'Reinstall LTK Manager v1.33.0, then open Bocchi and click Apply once.'
-    }
-
-    foreach ($signedFile in @($bridgeManager, $bridgePatcher)) {
-        if (-not (Test-Path -LiteralPath $signedFile)) { continue }
-        $signature = Get-AuthenticodeStatus $signedFile
-        if (-not $signature) { continue }
-        if ($signature.Status -eq 'Valid') {
-            $signerText = if ($signature.Signer) { " ($($signature.Signer))" } else { '' }
-            Add-Result 'OK' 'Bridge signature' "$(Get-BaseName $signedFile) has a valid signature$signerText"
+    if (Test-Path -LiteralPath $wadPlans) {
+        $planCount = @(Get-ChildItem -LiteralPath $wadPlans -Filter '*.plan' -File -ErrorAction SilentlyContinue).Count
+        if ($planCount -gt 0) {
+            Add-Result 'OK' 'WadAlign plans' "$planCount saved plan(s)"
         } else {
-            Add-Result 'FAIL' 'Bridge signature' "$(Get-BaseName $signedFile) has an invalid signature ($($signature.Status))" @("File: $signedFile") 'An antivirus or another program may have modified the private copy. Delete %APPDATA%\bocchi\official-ltk-bridge\app, then open Bocchi and click Apply once.'
+            Add-Result 'INFO' 'WadAlign plans' 'No saved plan yet' @('The first Apply builds one.')
         }
-    }
-
-    if (Test-Path -LiteralPath $bridgeManifest) {
-        Add-Result 'OK' 'Bridge manifest' 'bocchi-install.json is present'
-    } else {
-        Add-Result 'WARN' 'Bridge manifest' 'Bocchi has no install manifest for its private LTK copy' @() 'Delete the folder %APPDATA%\bocchi\official-ltk-bridge\app, then open Bocchi and click Apply once.'
-    }
-
-    if ((Test-Path -LiteralPath $bridgeManager) -and (Test-Path -LiteralPath $bridgeManifest)) {
-        $bridgeManifestData = Read-JsonFile $bridgeManifest
-        if ($bridgeManifestData -and $bridgeManifestData.managerSha256) {
-            try {
-                $actualHash = (Get-FileHash -LiteralPath $bridgeManager -Algorithm SHA256 -ErrorAction Stop).Hash
-                if ($actualHash.ToLowerInvariant() -eq ([string]$bridgeManifestData.managerSha256).ToLowerInvariant()) {
-                    Add-Result 'OK' 'Bridge integrity' 'The private ltk-manager.exe matches its manifest'
-                } else {
-                    Add-Result 'WARN' 'Bridge integrity' 'The private ltk-manager.exe does not match its manifest' @() 'Antivirus may have changed the file. Delete %APPDATA%\bocchi\official-ltk-bridge\app, then open Bocchi and click Apply once.'
-                }
-            } catch {
-                Add-Result 'INFO' 'Bridge integrity' 'Could not hash the private ltk-manager.exe'
-            }
-        }
-    }
-
-    $bridgeApp = Join-Path $script:BridgeRoot 'app'
-    if (Test-Path -LiteralPath $bridgeApp) {
-        $bridgeAppWritable = Test-IsWritable $bridgeApp
-        if ($bridgeAppWritable -eq $false) {
-            Add-Result 'FAIL' 'Bridge folder' "$bridgeApp is not writable" @() 'Fix permissions on %APPDATA%\bocchi, or delete the folder and let Bocchi recreate it.'
-        }
-    }
-
-    if (Test-Path -LiteralPath $bridgeLibrary) {
-        $libraryWritable = Test-IsWritable $bridgeLibrary
-        if ($libraryWritable -eq $true) {
-            Add-Result 'OK' 'LTK library' "$bridgeLibrary is writable"
-        } elseif ($libraryWritable -eq $false) {
-            Add-Result 'FAIL' 'LTK library' "$bridgeLibrary is not writable" @() 'Fix permissions on %APPDATA%\bocchi, or delete the folder and let Bocchi recreate it.'
-        }
-    } else {
-        Add-Result 'WARN' 'LTK library' 'Bocchi has not created its mod library yet' @() 'Open Bocchi and click Apply once.'
-    }
-
-    $sessionFile = Join-Path $script:BridgeRoot 'bridge-session.json'
-    $runtimeJournal = Join-Path $script:BridgeRoot 'settings.runtime.previous.json'
-    $bocchiRunning = @(Get-RunningProcesses @('Bocchi', 'bocchi-ltk-bridge'))
-    $sessionExists = Test-Path -LiteralPath $sessionFile
-    $journalExists = Test-Path -LiteralPath $runtimeJournal
-
-    if ($sessionExists) {
-        $sessionJson = Read-JsonFile $sessionFile
-        $supervisorPid = 0
-        if ($sessionJson -and $sessionJson.supervisorPid) { $supervisorPid = [int]$sessionJson.supervisorPid }
-
-        $supervisorAlive = $false
-        if ($supervisorPid -gt 0) {
-            $supervisorAlive = $null -ne (Get-Process -Id $supervisorPid -ErrorAction SilentlyContinue)
-        }
-
-        if ($bocchiRunning.Count -gt 0 -or $supervisorAlive) {
-            Add-Result 'INFO' 'LTK session' 'An LTK settings session is currently active' @("File: $sessionFile")
-        } else {
-            Add-Result 'WARN' 'LTK session' 'A previous LTK settings session was not cleaned up' @("File: $sessionFile") 'Close Bocchi, LTK Manager and League, then start Bocchi again. It will try to restore the previous LTK settings. If recovery fails, delete bridge-session.json and start Bocchi again.'
-        }
-    }
-
-    if ($journalExists -and -not $sessionExists) {
-        Add-Result 'FAIL' 'LTK session' 'Orphaned LTK settings journal found' @("File: $runtimeJournal", 'Without a matching bridge-session.json, Bocchi refuses to recover it.') 'Close Bocchi, LTK Manager and League. Rename settings.runtime.previous.json to settings.runtime.previous.bad, then start Bocchi again. If LTK settings look wrong afterwards, set the League path and mod storage again in LTK Manager.'
     }
 } elseif ($script:InjectionMethod -eq 'cslol') {
     $toolsPath = $null
@@ -1244,236 +1040,13 @@ if ($script:InjectionMethod -eq 'ltk') {
     if (Test-Path -LiteralPath $modTools) {
         Add-Result 'OK' 'cslol tools' $modTools
     } else {
-        Add-Result 'FAIL' 'cslol tools' "mod-tools.exe was not found in $toolsPath" @() 'Open Bocchi > Settings and download cslol-tools, or switch the injection method to LTK.'
+        Add-Result 'FAIL' 'cslol tools' "mod-tools.exe was not found in $toolsPath" @() 'Open Bocchi > Settings and download cslol-tools, or switch the injection method to WadAlign.'
     }
 
     if (Test-Path -LiteralPath $cslolDll) {
         Add-Result 'OK' 'cslol DLL' $cslolDll
     } else {
-        Add-Result 'FAIL' 'cslol DLL' "cslol-dll.dll was not found in $toolsPath" @() 'Put cslol-dll.dll in the cslol-tools folder, or switch the injection method to LTK.'
-    }
-}
-
-# ---------------------------------------------------------------------------
-# LTK Manager
-# ---------------------------------------------------------------------------
-
-Add-Section 'LTK Manager'
-
-$ltkInstalls = @(Get-LtkInstalls)
-
-if ($ltkInstalls.Count -eq 0) {
-    if ($script:InjectionMethod -eq 'cslol') {
-        Add-Result 'INFO' 'LTK install' 'LTK Manager is not installed' @('Bocchi is using the cslol injection method, so this is fine.')
-    } else {
-        Add-Result 'FAIL' 'LTK install' 'LTK Manager is not installed' @() 'Download LTK Manager v1.33.0 from https://github.com/LeagueToolkit/ltk-manager/releases/tag/v1.33.0, install it, then open Bocchi and click Apply once.'
-    }
-} else {
-    foreach ($install in $ltkInstalls) {
-        $versionText = $install.Version
-        if (-not $versionText) { $versionText = Get-FileVersion $install.Manager }
-
-        if (Test-Path -LiteralPath $install.Manager) {
-            Add-Result 'OK' 'LTK install' $install.InstallDir @("Version: $versionText", "Found via: $($install.Source)")
-        } else {
-            Add-Result 'FAIL' 'LTK install' "LTK Manager is incomplete at $($install.InstallDir)" @('ltk-manager.exe is missing.') 'Reinstall LTK Manager v1.33.0.'
-        }
-
-        if (Test-Path -LiteralPath $install.Patcher) {
-            Add-Result 'OK' 'LTK patcher' $install.Patcher
-        } else {
-            Add-Result 'FAIL' 'LTK patcher' "ltk_patcher_host.exe is missing at $($install.InstallDir)" @() 'Reinstall LTK Manager v1.33.0. The patcher host must sit next to ltk-manager.exe.'
-        }
-
-        foreach ($signedFile in @($install.Manager, $install.Patcher)) {
-            if (-not (Test-Path -LiteralPath $signedFile)) { continue }
-            $signature = Get-AuthenticodeStatus $signedFile
-            if (-not $signature) { continue }
-            if ($signature.Status -eq 'Valid') {
-                $signerText = if ($signature.Signer) { " ($($signature.Signer))" } else { '' }
-                Add-Result 'OK' 'LTK signature' "$(Get-BaseName $signedFile) has a valid signature$signerText"
-            } else {
-                Add-Result 'FAIL' 'LTK signature' "$(Get-BaseName $signedFile) has an invalid signature ($($signature.Status))" @("File: $signedFile") 'An antivirus or another program may have modified the file. Reinstall LTK Manager v1.33.0 from its official release, then add its folder to your antivirus exclusions.'
-            }
-        }
-
-        if (Test-Path -LiteralPath $install.Manager) {
-            $managerHash = Get-Sha256 $install.Manager
-            if ($managerHash) {
-                if ($script:LtkManagerDigests.ContainsKey($managerHash)) {
-                    Add-Result 'OK' 'LTK build' "ltk-manager.exe matches the verified LTK $($script:LtkManagerDigests[$managerHash]) build" @("SHA-256: $managerHash")
-                } else {
-                    Add-Result 'WARN' 'LTK build' 'ltk-manager.exe is not a build Bocchi has verified' @("SHA-256: $managerHash", "Found via: $($install.Source)") 'It may still work, but it has not been tested. If Apply fails, install the official LTK Manager 1.33.0 from https://github.com/LeagueToolkit/ltk-manager/releases/tag/v1.33.0.'
-                }
-            }
-        }
-
-        if (Test-Path -LiteralPath $install.Patcher) {
-            $hostHash = Get-Sha256 $install.Patcher
-            if ($hostHash) {
-                if ($hostHash -eq $script:LtkHostDigest) {
-                    Add-Result 'OK' 'LTK build' 'ltk_patcher_host.exe matches the verified patcher host'
-                } else {
-                    Add-Result 'WARN' 'LTK build' 'ltk_patcher_host.exe is not the verified patcher host' @("SHA-256: $hostHash") 'An antivirus may have changed it, or this is a different LTK build. Reinstall the official LTK Manager 1.33.0.'
-                }
-            }
-        }
-    }
-
-    if (Test-Path -LiteralPath $script:LtkData) {
-        $ltkDataWritable = Test-IsWritable $script:LtkData
-        if ($ltkDataWritable -eq $false) {
-            Add-Result 'FAIL' 'LTK data' 'LTK Manager cannot write to its app data folder' @() 'Fix permissions on %APPDATA%\dev.leaguetoolkit.manager, or run LTK Manager once as the same Windows user who installed it.'
-        }
-    }
-
-    $ltkSettingsFile = Join-Path $script:LtkData 'settings.json'
-    $ltkSettings = Read-JsonFile $ltkSettingsFile
-
-    if ($ltkSettings) {
-        Add-Result 'OK' 'LTK settings' $ltkSettingsFile
-
-        if ($ltkSettings.leaguePath) {
-            $ltkLeaguePath = [string]$ltkSettings.leaguePath
-            if ($script:League) {
-                if ((Get-NormalizedPath $ltkLeaguePath) -ne (Get-NormalizedPath $script:League.Root)) {
-                    Add-Result 'WARN' 'LTK League path' "LTK Manager points at: $ltkLeaguePath" @("League is actually at: $($script:League.Root)") 'Open LTK Manager > Settings and correct the League installation path.'
-                } else {
-                    Add-Result 'OK' 'LTK League path' 'LTK Manager points at the detected League folder'
-                }
-            }
-        } else {
-            Add-Result 'WARN' 'LTK League path' 'LTK Manager has no League path saved' @() 'Open LTK Manager > Settings and select your League of Legends folder.'
-        }
-
-        if ($ltkSettings.builtinMods) {
-            $baseSkins = [string]$ltkSettings.builtinMods.baseSkins
-            if ($baseSkins -eq 'allChampions') {
-                Add-Result 'WARN' 'LTK base skins' 'LTK Manager is set to "Base skins: Every champion"' @() 'Open LTK Manager > Settings > Built-in mods and set Base skins to Off or "Modded champions only". "Every champion" puts every champion archive (about 16 GB) into the overlay, so Apply takes minutes and the game can start before the patcher is ready.'
-            } elseif ($baseSkins) {
-                Add-Result 'OK' 'LTK base skins' "Base skins scope: $baseSkins"
-            }
-            $inking = $ltkSettings.builtinMods.characterInking
-            if ($inking -and $inking.enabled -eq $true -and ([string]$inking.scope) -eq 'all') {
-                Add-Result 'WARN' 'LTK character inking' 'Character inking is enabled for every champion in LTK Manager' @() 'Open LTK Manager > Settings > Built-in mods and turn character inking off, or limit it to the champions you use. Inking every champion slows every build down.'
-            }
-        }
-
-        if ($null -ne $ltkSettings.autoHealthCheckEnabled) {
-            if ($ltkSettings.autoHealthCheckEnabled -eq $true) {
-                Add-Result 'INFO' 'LTK mod check' 'LTK Manager will check every mod Bocchi installs on each Apply' @() 'Bocchi turns "Automatically check mods" off on Apply. If it stays on, open LTK Manager > Settings > Library and turn it off: on a hard drive that check can hold the loading screen for minutes.'
-            } else {
-                Add-Result 'OK' 'LTK mod check' 'Automatic mod check is off'
-            }
-        }
-
-        if ($ltkSettings.modStoragePath) {
-            $storage = [string]$ltkSettings.modStoragePath
-            if (-not (Test-Path -LiteralPath $storage)) {
-                Add-Result 'WARN' 'LTK storage' "LTK Manager's mod storage does not exist: $storage" @() 'Open LTK Manager > Settings and choose an existing folder for mod storage.'
-            } else {
-                $storageWritable = Test-IsWritable $storage
-                if ($storageWritable -eq $true) {
-                    Add-Result 'OK' 'LTK storage' "$storage is writable"
-                } elseif ($storageWritable -eq $false) {
-                    Add-Result 'FAIL' 'LTK storage' "$storage is not writable" @() 'Choose a different mod storage folder in LTK Manager or fix its permissions.'
-                }
-
-                if ($script:League) {
-                    $storageNormalized = Get-NormalizedPath $storage
-                    $leagueNormalized = Get-NormalizedPath $script:League.Root
-                    if ($storageNormalized.StartsWith($leagueNormalized + '\')) {
-                        Add-Result 'WARN' 'LTK storage' 'Mod storage is inside the League installation' @() 'Move mod storage to a separate folder in LTK Manager > Settings.'
-                    }
-                }
-
-                $storageCloud = Test-CloudPath $storage
-                if ($storageCloud) {
-                    Add-Result 'WARN' 'LTK storage' "Mod storage is inside a cloud-synced folder ($storageCloud)" @() 'Move mod storage to a local-only folder. Cloud-only mods can break the overlay.'
-                }
-
-                $storageFreeGB = Get-FreeGB $storage
-                if ($null -ne $storageFreeGB) {
-                    if ($storageFreeGB -lt 1) {
-                        Add-Result 'FAIL' 'LTK disk space' "Only $storageFreeGB GB free where mods are stored" @() 'Free up space or choose another mod storage folder in LTK Manager.'
-                    } elseif ($storageFreeGB -lt 5) {
-                        Add-Result 'WARN' 'LTK disk space' "$storageFreeGB GB free where mods are stored" @() 'Applying large skins needs temporary disk space.'
-                    } else {
-                        Add-Result 'OK' 'LTK disk space' "$storageFreeGB GB free"
-                    }
-                }
-            }
-        }
-    } else {
-        Add-Result 'WARN' 'LTK settings' 'LTK Manager settings were not found' @('LTK Manager has not been started yet, or it stores its data elsewhere.') 'Start LTK Manager once, then run this script again.'
-    }
-
-    $logFiles = @()
-    foreach ($logDir in @(
-        (Join-Path $script:LtkData 'logs'),
-        (Join-Path $env:LOCALAPPDATA 'dev.leaguetoolkit.manager\logs')
-    )) {
-        if ($logDir -and (Test-Path -LiteralPath $logDir)) {
-            $logFiles += @(Get-ChildItem -LiteralPath $logDir -File -Recurse -ErrorAction SilentlyContinue)
-        }
-    }
-    $publicDir = 'C:\Users\Public'
-    if (Test-Path -LiteralPath $publicDir) {
-        $logFiles += @(Get-ChildItem -LiteralPath $publicDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)^ltk.*\.log$' })
-    }
-    $logFiles = @($logFiles | Sort-Object LastWriteTime -Descending)
-
-    if ($logFiles.Count -eq 0) {
-        Add-Result 'INFO' 'LTK log' 'No LTK log files yet' @('LTK Manager creates logs after its first patcher run.')
-    } else {
-        $logText = ''
-        $logNames = @()
-        foreach ($logFile in @($logFiles | Select-Object -First 3)) {
-            $logNames += $logFile.Name
-            try { $logText += ((Get-Content -LiteralPath $logFile.FullName -Tail 300 -ErrorAction Stop) -join "`n") + "`n" } catch {}
-        }
-        $logLabel = ($logNames -join ', ')
-
-        if ($logText -match '(?i)LEAGUE_ELEVATED(?!\s*=\s*false)') {
-            Add-Result 'WARN' 'LTK log' 'The LTK log mentions LEAGUE_ELEVATED' @("Log: $logLabel") 'Fix the League elevation finding above, then close League, Riot Client, Bocchi and LTK Manager completely and restart them normally.'
-        } elseif ($logText -match '(?i)MANAGER_ELEVATED(?!\s*=\s*false)') {
-            Add-Result 'WARN' 'LTK log' 'The LTK log mentions MANAGER_ELEVATED' @("Log: $logLabel") 'LTK Manager is running elevated. Close it and start it normally; if the Windows shell is elevated, fix the account/UAC finding above.'
-        } elseif ($logText -match '(?i)(os error 740|requires elevation)') {
-            Add-Result 'FAIL' 'LTK log' 'Windows refused to start an LTK program without administrator rights (error 740)' @("Log: $logLabel") 'ltk-manager.exe or ltk_patcher_host.exe is ticked "Run this program as an administrator". Untick it in Properties > Compatibility (use "Change settings for all users" too), close LTK Manager including its tray icon, then reopen Bocchi and click Apply again.'
-        } elseif ($logText -match '(?i)no patcher dll is available' -and $logText -match '(?i)error sending request') {
-            Add-Result 'WARN' 'LTK log' "Something blocked LTK Manager's patcher download" @("Log: $logLabel") 'LTK Manager could not reach its delivery service (patcher.leaguetoolkit.dev): a firewall, antivirus, VPN, proxy or DNS blocker on this PC or network stopped it. Allow ltk-manager.exe through Windows Firewall and your antivirus, turn off any VPN, proxy or DNS blocker, then reopen Bocchi and click Apply again.'
-        } elseif ($logText -match '(?i)no patcher dll is available') {
-            Add-Result 'WARN' 'LTK log' "LTK Manager's delivery service refused its patcher" @("Log: $logLabel") 'Nothing on this PC is broken. Retry in a few minutes, or from another network (turn off a VPN or proxy). If LTK Manager also fails when you run it on its own, report it to LTK Manager''s issue tracker.'
-        } elseif ($logText -match '(?i)close the existing (manager|patcher|game)') {
-            Add-Result 'WARN' 'LTK log' 'The LTK log says a Manager/patcher/game was still running' @("Log: $logLabel") 'End ltk-manager.exe and ltk_patcher_host.exe in Task Manager (Ctrl+Shift+Esc, Details tab), then reopen Bocchi and click Apply again.'
-        } elseif ($logText -match '(?i)(ltk_patcher_host[^\n]*(missing|not found)|host[_ ]missing)') {
-            Add-Result 'FAIL' 'LTK log' 'The LTK log says its patcher host is missing' @("Log: $logLabel") 'An antivirus likely removed ltk_patcher_host.exe. Reinstall LTK Manager v1.33.0 and add its folder to your antivirus exclusions.'
-        } elseif ($logText -match '(?i)(invalid signature|signature (check )?failed|not signed|untrusted)') {
-            Add-Result 'FAIL' 'LTK log' 'The LTK log reports a signature failure' @("Log: $logLabel") 'A patcher file was modified or damaged. Reinstall LTK Manager v1.33.0 from its official release and add it to your antivirus exclusions.'
-        } elseif ($logText -match '(?i)(unknown command|unsupported command|outdated|too old)') {
-            Add-Result 'WARN' 'LTK log' 'The LTK log reports an outdated LTK Manager' @("Log: $logLabel") 'Update LTK Manager to v1.33.0 or newer, then open Bocchi and click Apply once.'
-        } elseif ($logText -match '(?i)not allowed by ACL|command plugin:library') {
-            Add-Result 'WARN' 'LTK log' 'The LTK log shows a "not allowed by ACL" refusal' @("Log: $logLabel") 'An LTK Manager older than v1.24.1 cannot answer the mod-library commands Bocchi needs. Update or reinstall LTK Manager v1.33.0, then open Bocchi and click Apply again.'
-        } elseif ($logText -match '(?i)(access is denied|permission denied|refused)') {
-            Add-Result 'INFO' 'LTK log' "Recent access messages in $logLabel" @() 'If patching also fails, check antivirus and Controlled Folder Access.'
-        } else {
-            Add-Result 'OK' 'LTK log' "No known errors in $logLabel"
-        }
-    }
-
-    $bridgeEvents = Join-Path $script:BridgeRoot 'libraries\persistent\bocchi-bridge-events.jsonl'
-    if (Test-Path -LiteralPath $bridgeEvents) {
-        $badEvents = @()
-        try {
-            $badEvents = @(Get-Content -LiteralPath $bridgeEvents -Tail 400 -ErrorAction Stop | Where-Object {
-                $_ -match '(?i)"event"\s*:\s*"[^"]*(error|fail|crash|abort|timeout|killed|denied)[^"]*"'
-            } | Select-Object -Last 5)
-        } catch {}
-        if ($badEvents.Count -gt 0) {
-            Add-Result 'WARN' 'Bridge log' 'Recent Bocchi bridge events report a failure' $badEvents "Log: $bridgeEvents"
-        } else {
-            Add-Result 'OK' 'Bridge log' 'No recent bridge failures before this run'
-        }
+        Add-Result 'FAIL' 'cslol DLL' "cslol-dll.dll was not found in $toolsPath" @() 'Put cslol-dll.dll in the cslol-tools folder, or switch the injection method to WadAlign.'
     }
 }
 
@@ -1483,7 +1056,7 @@ if ($ltkInstalls.Count -eq 0) {
 
 Add-Section 'Other'
 
-# LTK Manager and Bocchi's bridge helper are MSVC binaries. Without the
+# Bocchi's cslol tools and its on-the-fly helper are MSVC binaries. Without the
 # Microsoft Visual C++ 2015-2022 runtime they fail to load with exit code
 # 0xC0000135 (3221225781), and Windows shows "MSVCP140.dll was not found".
 $runtimeMissing = @()
@@ -1495,7 +1068,7 @@ foreach ($runtimeDll in @('MSVCP140.dll', 'VCRUNTIME140.dll')) {
     if (-not $runtimeFound) { $runtimeMissing += $runtimeDll }
 }
 if ($runtimeMissing.Count -gt 0) {
-    Add-Result 'FAIL' 'Visual C++ runtime' ("Missing: " + ($runtimeMissing -join ', ')) @("LTK Manager and Bocchi's bridge helper cannot start without the Microsoft Visual C++ 2015-2022 runtime.") 'Install the Microsoft Visual C++ Redistributable (x64) from https://aka.ms/vs/17/release/vc_redist.x64.exe, then restart the PC and open Bocchi again.'
+    Add-Result 'FAIL' 'Visual C++ runtime' ("Missing: " + ($runtimeMissing -join ', ')) @("Bocchi's cslol tools and helper cannot start without the Microsoft Visual C++ 2015-2022 runtime.") 'Install the Microsoft Visual C++ Redistributable (x64) from https://aka.ms/vs/17/release/vc_redist.x64.exe, then restart the PC and open Bocchi again.'
 } else {
     Add-Result 'OK' 'Visual C++ runtime' 'The Microsoft Visual C++ 2015-2022 runtime is installed'
 }
@@ -1532,12 +1105,12 @@ if ($ifeoEntries.Count -gt 0) {
     }
     Add-Result 'FAIL' 'Image hijack' 'A debugger is attached to a League or patcher executable' $details 'Remove the Debugger value under HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\<exe>. This is usually left by an antivirus, a debugger or malware; fix or remove the program that created it.'
 } else {
-    Add-Result 'OK' 'Image hijack' 'No debugger is attached to League of Legends, LTK or Bocchi executables'
+    Add-Result 'OK' 'Image hijack' 'No debugger is attached to League of Legends, cslol or Bocchi executables'
 }
 
 $cfa = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Windows Defender Exploit Guard\Controlled Folder Access' 'EnableControlledFolderAccess'
 if ($cfa -eq 1 -or $cfa -eq 2) {
-    Add-Result 'WARN' 'Windows Defender' 'Controlled Folder Access is enabled' @() 'It can block Bocchi or LTK Manager from writing mods. Add them under Windows Security > Virus & threat protection > Ransomware protection > Allow an app through Controlled folder access.'
+    Add-Result 'WARN' 'Windows Defender' 'Controlled Folder Access is enabled' @() 'It can block Bocchi from writing mods. Add it under Windows Security > Virus & threat protection > Ransomware protection > Allow an app through Controlled folder access.'
 } else {
     Add-Result 'OK' 'Windows Defender' 'Controlled Folder Access is not blocking writes'
 }
@@ -1565,7 +1138,7 @@ if ($avProducts.Count -gt 0) {
         Add-Result 'INFO' 'Antivirus' ('Registered: ' + ($avNames -join ', '))
         $knownBlockers = @($avNames | Where-Object { $_ -match '(?i)\b360\b|Qihoo' })
         if ($knownBlockers.Count -gt 0) {
-            Add-Result 'WARN' 'Antivirus' '360 Total Security / Qihoo is installed' @() 'It is known to block patcher files silently. Check its quarantine and protection history for Bocchi, ltk-manager.exe and ltk_patcher_host.exe, then restore them or replace 360 with Windows Defender.'
+            Add-Result 'WARN' 'Antivirus' '360 Total Security / Qihoo is installed' @() 'It is known to block patcher files silently. Check its quarantine and protection history for Bocchi and mod-tools.exe, then restore them or replace 360 with Windows Defender.'
         }
     }
 } else {
@@ -1581,17 +1154,18 @@ if ($Fix) {
 
     Write-Host ''
     Write-Host 'Applying the "Run as administrator" fix' -ForegroundColor Cyan
-    Write-Host '  Removes the RUNASADMIN compatibility flag from League, Riot, LTK and Bocchi.' -ForegroundColor DarkGray
+    Write-Host '  Removes the RUNASADMIN compatibility flag from League, Riot, cslol and Bocchi.' -ForegroundColor DarkGray
+    Write-Host '  Other compatibility settings on those programs are kept.' -ForegroundColor DarkGray
 
     $targets = @()
     $targets += $leagueRiotRunAs
-    $targets += $ltkRunAs
+    $targets += $cslolRunAs
     $targets += $bocchiRunAs
 
     if ($targets.Count -eq 0) {
         Write-Host ''
         Write-Host '  Nothing to fix.' -ForegroundColor Green
-        Write-Host '  No "Run as administrator" compatibility flags are set on League, Riot, LTK or Bocchi.' -ForegroundColor DarkGray
+        Write-Host '  No "Run as administrator" compatibility flags are set on League, Riot, cslol or Bocchi.' -ForegroundColor DarkGray
         Write-Host '  No change was made.' -ForegroundColor DarkGray
         Add-Result 'OK' 'Fix' 'Nothing to fix: no "Run as administrator" compatibility flags are set'
     } else {
@@ -1635,15 +1209,30 @@ if ($Fix) {
                     $registryKey = $hive.OpenSubKey($subKey, $true)
                     if (-not $registryKey) { throw "Cannot open or write to $($target.Key)" }
                     try {
-                        $registryKey.DeleteValue($target.Exe, $false)
+                        # Drop RUNASADMIN only: the same value can also hold
+                        # other settings, such as DPI scaling or disabled
+                        # fullscreen optimizations, which stay as they are.
+                        $kept = Get-LayersWithoutRunAs ([string]$registryKey.GetValue($target.Exe, ''))
+                        if ($kept) {
+                            $registryKey.SetValue($target.Exe, $kept, [Microsoft.Win32.RegistryValueKind]::String)
+                        } else {
+                            $registryKey.DeleteValue($target.Exe, $false)
+                        }
                     } finally {
                         $registryKey.Close()
                     }
                     $removed++
-                    Add-Result 'OK' 'Fix' "Removed RUNASADMIN from $($target.Exe)" @("Registry: $($target.Root)")
+                    $detail = @("Registry: $($target.Root)")
+                    if ($kept) { $detail += "Other compatibility settings kept: $kept" }
+                    Add-Result 'OK' 'Fix' "Removed RUNASADMIN from $($target.Exe)" $detail
                 } catch {
                     $registryKeyText = $target.Key -replace '^HKCU:\\', 'HKCU\' -replace '^HKLM:\\', 'HKLM\'
-                    $command = 'reg delete "' + $registryKeyText + '" /v "' + $target.Exe + '" /f'
+                    $keptText = Get-LayersWithoutRunAs $target.Layers
+                    if ($keptText) {
+                        $command = 'reg add "' + $registryKeyText + '" /v "' + $target.Exe + '" /t REG_SZ /d "' + $keptText + '" /f'
+                    } else {
+                        $command = 'reg delete "' + $registryKeyText + '" /v "' + $target.Exe + '" /f'
+                    }
                     Add-Result 'FAIL' 'Fix' "Could not remove RUNASADMIN from $($target.Exe)" @([string]$_.Exception.Message) "Open an elevated Command Prompt and run: $command"
                 }
             }
@@ -1661,8 +1250,8 @@ if ($Fix) {
                 Add-Result 'WARN' 'Fix' "$($remaining.Count) RUNASADMIN entries are still present" @() 'Run this script as administrator, or use the reg delete commands shown above.'
             }
 
-            Write-Host '  Close League, Riot Client, Bocchi and LTK Manager completely, then start them normally.' -ForegroundColor Cyan
-            Add-Result 'INFO' 'Fix' 'Close League, Riot Client, Bocchi and LTK Manager completely, then start them normally'
+            Write-Host '  Close League, Riot Client and Bocchi completely, then start them normally.' -ForegroundColor Cyan
+            Add-Result 'INFO' 'Fix' 'Close League, Riot Client and Bocchi completely, then start them normally'
 
             if ($allGone) {
                 $fixedResults = @($script:Results | Where-Object { $_.Tag -eq 'RUNASADMIN' })
@@ -1692,14 +1281,13 @@ Write-Host ("Summary: $failCount failed, $warnCount warnings, $okCount passed, $
 Write-Host ('=' * 62) -ForegroundColor DarkGray
 
 $leagueProcessElevated = @($script:Results | Where-Object { $_.Area -eq 'League process' -and $_.Status -eq 'FAIL' }).Count -gt 0
-$managerProcessElevated = @($script:Results | Where-Object { $_.Area -eq 'LTK process' -and $_.Status -eq 'FAIL' }).Count -gt 0
 $windowsAdminShell = @($script:Results | Where-Object { $_.Area -in @('Windows shell', 'Account', 'User Account Control') -and $_.Status -in @('FAIL', 'WARN') }).Count -gt 0
 
 if ($leagueRiotRunAs.Count -gt 0 -or $leagueProcessElevated) {
     Write-Host ''
     if ($script:LeagueElevationFixed) {
         Write-Host 'LEAGUE_ELEVATED fix applied.' -ForegroundColor Green
-        Write-Host '  Close League, Riot Client, Bocchi and LTK Manager completely, then reopen them normally.' -ForegroundColor Green
+        Write-Host '  Close League, Riot Client and Bocchi completely, then reopen them normally.' -ForegroundColor Green
     } else {
         Write-Host 'DIAGNOSIS: LEAGUE_ELEVATED' -ForegroundColor Red
         if ($leagueRiotRunAs.Count -gt 0) {
@@ -1709,16 +1297,9 @@ if ($leagueRiotRunAs.Count -gt 0 -or $leagueProcessElevated) {
             Write-Host '  League or Riot is currently running as administrator.' -ForegroundColor Red
             Write-Host '  Close League and Riot Client completely, then start them normally.' -ForegroundColor Red
         }
-        Write-Host '  LTK Manager refuses to patch an elevated game.' -ForegroundColor Red
-        Write-Host '  After fixing it, fully close League, Riot Client, Bocchi and LTK Manager before reopening them.' -ForegroundColor Red
+        Write-Host '  The patcher refuses to work with an elevated game.' -ForegroundColor Red
+        Write-Host '  After fixing it, fully close League, Riot Client and Bocchi before reopening them.' -ForegroundColor Red
     }
-}
-
-if ($managerProcessElevated -and -not $windowsAdminShell) {
-    Write-Host ''
-    Write-Host 'DIAGNOSIS: MANAGER_ELEVATED' -ForegroundColor Red
-    Write-Host '  LTK Manager is running as administrator.' -ForegroundColor Red
-    Write-Host '  Close it and start it normally. Do not use "Run as administrator" on ltk-manager.exe or its shortcut.' -ForegroundColor Red
 }
 
 if ($windowsAdminShell) {
@@ -1726,7 +1307,7 @@ if ($windowsAdminShell) {
     Write-Host 'DIAGNOSIS: WINDOWS_ADMIN_SHELL' -ForegroundColor Red
     Write-Host '  Windows runs every program as administrator on this account.' -ForegroundColor Red
     if ($script:BuiltinAdmin) {
-        Write-Host '  This is the built-in Administrator account. Use a regular Windows account for League, Bocchi and LTK Manager.' -ForegroundColor Red
+        Write-Host '  This is the built-in Administrator account. Use a regular Windows account for League and Bocchi.' -ForegroundColor Red
     } elseif ($script:UacDisabled) {
         Write-Host '  User Account Control is off. Turn it back on, then restart the PC.' -ForegroundColor Red
     } else {
@@ -1734,47 +1315,14 @@ if ($windowsAdminShell) {
     }
 }
 
-$managerBusy = @($script:Results | Where-Object { $_.Area -eq 'LTK process' -and $_.Status -eq 'WARN' -and $_.Title -match 'still running while Bocchi is closed' }).Count -gt 0
-if ($managerBusy) {
-    Write-Host ''
-    Write-Host 'DIAGNOSIS: MANAGER_BUSY' -ForegroundColor Yellow
-    Write-Host '  A leftover LTK Manager or patcher is still running while Bocchi is closed.' -ForegroundColor Yellow
-    Write-Host '  It makes the next Apply fail with "Close the existing Manager/patcher/game before Apply".' -ForegroundColor Yellow
-    Write-Host '  End ltk-manager.exe and ltk_patcher_host.exe in Task Manager (Details tab), then reopen Bocchi.' -ForegroundColor Yellow
-    Write-Host '  Close Bocchi with "Quit Bocchi" from the tray next time so it stops LTK Manager itself.' -ForegroundColor Yellow
-}
-
-if ($script:AppBridgeNotRunning) {
-    Write-Host ''
-    Write-Host 'DIAGNOSIS: BRIDGE_NOT_RUNNING' -ForegroundColor Yellow
-    Write-Host '  Bocchi recorded that its own bridge helper was not running when it tried to Apply.' -ForegroundColor Yellow
-    Write-Host '  The bridge starts on the first Apply, not when Bocchi opens, so this is usually a' -ForegroundColor Yellow
-    Write-Host '  leftover state from an earlier failed or cancelled Apply.' -ForegroundColor Yellow
-    Write-Host '  Click Apply again in the current Bocchi version (it restarts the bridge automatically).' -ForegroundColor Yellow
-    Write-Host '  If it repeats, quit Bocchi from the tray (Quit Bocchi), reopen it, then Apply.' -ForegroundColor Yellow
-}
-
-if ($script:AppPatcherOutdated) {
-    Write-Host ''
-    Write-Host 'DIAGNOSIS: PATCHER_OUTDATED' -ForegroundColor Yellow
-    Write-Host '  Bocchi recorded that LTK Manager''s patcher does not support this League patch' -ForegroundColor Yellow
-    Write-Host '  ("Unsupported Game Build" / PatcherOutOfDate). Your PC and Bocchi are fine; only' -ForegroundColor Yellow
-    Write-Host '  LTK Manager is behind.' -ForegroundColor Yellow
-    Write-Host '  Open LTK Manager from the Start menu, install the update it offers, then close it' -ForegroundColor Yellow
-    Write-Host '  (also from the system tray) and click Apply again in Bocchi.' -ForegroundColor Yellow
-    Write-Host '  If it is already up to date, it has not caught up with this patch yet: retry after' -ForegroundColor Yellow
-    Write-Host '  its next update.' -ForegroundColor Yellow
-}
-
 $vcRedistMissing = (@($script:Results | Where-Object { $_.Area -eq 'Visual C++ runtime' -and $_.Status -eq 'FAIL' }).Count -gt 0) -or $script:AppVcRedistMissing
 if ($vcRedistMissing) {
     Write-Host ''
     Write-Host 'DIAGNOSIS: VC_REDIST_MISSING' -ForegroundColor Red
     Write-Host '  The Microsoft Visual C++ 2015-2022 runtime is missing on this PC.' -ForegroundColor Red
-    Write-Host '  LTK Manager and Bocchi''s bridge helper cannot start without it, which shows as' -ForegroundColor Red
+    Write-Host '  Bocchi''s cslol tools and helper cannot start without it, which shows as' -ForegroundColor Red
     Write-Host '  "MSVCP140.dll was not found" or Bocchi error 3221225781 (0xC0000135).' -ForegroundColor Red
     Write-Host '  Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe, then restart the PC.' -ForegroundColor Red
-    Write-Host '  If LTK Manager still does not open, reinstall LTK Manager v1.33.0 afterwards.' -ForegroundColor Red
 }
 
 if ($script:SeenFixes.Count -gt 0) {
