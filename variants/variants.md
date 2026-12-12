@@ -82,6 +82,11 @@ Each variant needs a preview image at `variants/{id}.png` in this folder (transp
     { "id": 18080, "name": "Immortalized Legend Tristana (Stage 2)", "parentSkinNum": 80, "colors": ["#3CB371", "#228B22"] },
     { "id": 18998, "name": "Immortalized Legend Tristana (Stage 3)", "parentSkinNum": 80, "colors": ["#FFD700", "#FFFACD"] }
   ] },
+  { "championId": 37, "variants": [
+    { "id": 37988, "name": "DJ Sona Ultimate Remix (Form 1 - Know My Name)", "parentSkinNum": 77, "colors": ["#00C8FF", "#0057FF"] },
+    { "id": 37987, "name": "DJ Sona Ultimate Remix (Form 2 - FIRESTARTER)", "parentSkinNum": 77, "colors": ["#FF2D9B", "#8B008B"] },
+    { "id": 37986, "name": "DJ Sona Ultimate Remix (Form 3 - Live My Life)", "parentSkinNum": 77, "colors": ["#FFD700", "#FF9500"] }
+  ] },
   { "championId": 234, "variants": [] }
 ]
 ```
