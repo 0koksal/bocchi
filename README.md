@@ -4,7 +4,7 @@
   <img src="./resources/demo.gif">
   
   [![Installer](https://img.shields.io/badge/Installer-Windows-blue)](https://github.com/0koksal/bocchi/releases/latest)
-  [![Discord](https://img.shields.io/discord/1537070071825043486?color=5865F2&logo=discord&logoColor=white)](https://discord.gg/FVxNNhzNcP)
+  [![Discord](https://img.shields.io/discord/1537070071825043486?color=5865F2&logo=discord&logoColor=white)](https://discord.gg/72QbTtbnrS)
   [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 </div>
 
@@ -153,7 +153,7 @@ Use at your own risk. Skins are client-side only and do not provide any competit
 ## 📧 Contact
 
 - GitHub Issues: [Create an issue](https://github.com/0koksal/bocchi/issues)
-- Discord Server: [Join our community](https://discord.gg/FVxNNhzNcP)
+- Discord Server: [Join our community](https://discord.gg/72QbTtbnrS)
 - GitHub Repository: [Star on GitHub](https://github.com/0koksal/bocchi)
 
 ## 💝 Support
